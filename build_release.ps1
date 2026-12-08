@@ -48,6 +48,7 @@ bin/
 '@
 $requirements = @'
 customtkinter
+Pillow
 requests
 mutagen
 rapidfuzz
@@ -68,7 +69,7 @@ Remove-Item -Recurse -Force "$root\build", "$root\release", "$root\YTMusicSync.s
 
 Get-Process YTMusicSync -ErrorAction SilentlyContinue | Stop-Process -Force
 python -m PyInstaller --noconfirm --onedir --windowed --name YTMusicSync --distpath release `
-    --collect-all customtkinter --hidden-import yt_dlp gui.py
+    --icon icon.ico --add-data "icon.ico;." --add-data "fonts;fonts" --collect-all customtkinter --collect-all yt_dlp_ejs --hidden-import yt_dlp gui.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller завершился с ошибкой" }
 
 # --- 3. Копирование bin ---------------------------------------------------

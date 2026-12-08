@@ -20,3 +20,13 @@ venv/
 bin/
 *.exe
 *.zip
+
+cookies*.txt
+*cookies*
+*.cookies
+*.info.json
+covers_missing.txt
+config.json
+library_index.json
+downloaded_ids.txt
+sync.log

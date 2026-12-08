@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -15,6 +16,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
+
+from urllib.parse import quote_plus
 
 import requests
 from mutagen import File as MutagenFile
@@ -50,6 +53,7 @@ DEFAULTS: dict[str, Any] = {
     "DOWNLOADED_IDS_FILE": "downloaded_ids.txt",
     "AUTO_CHECK_ON_START": True,
     "AUTO_DOWNLOAD_ON_START": False,
+    "AUTO_UPDATE_YTDLP": False,
 }
 
 
@@ -70,6 +74,23 @@ def get_bundle_dir() -> Path:
 
 LOG_FILE_HANDLE: Any = None
 GUI_LOG_CALLBACK: Optional[Callable[[str, str], None]] = None
+
+
+LAST_ERROR: dict[str, str] = {"code": ""}
+EVENT_CALLBACK: Optional[Callable[[str, dict[str, Any]], None]] = None
+
+
+def set_event_callback(callback: Optional[Callable[[str, dict[str, Any]], None]]) -> None:
+    global EVENT_CALLBACK
+    EVENT_CALLBACK = callback
+
+
+def emit(kind: str, **data: Any) -> None:
+    if EVENT_CALLBACK:
+        try:
+            EVENT_CALLBACK(kind, data)
+        except Exception:
+            pass
 
 
 def set_gui_logger(callback: Optional[Callable[[str, str], None]]) -> None:
@@ -333,30 +354,88 @@ class LibraryIndex:
                 yield entry
 
 
-def resolve_binary(name: str) -> Optional[str]:
+def _resolve_shim(path: str) -> str:
+    shim = Path(path).with_suffix(".shim")
+    if shim.exists():
+        try:
+            for line in shim.read_text(encoding="utf-8", errors="replace").splitlines():
+                key, _, value = line.partition("=")
+                if key.strip().lower() == "path":
+                    real = value.strip().strip('"')
+                    if real and Path(real).exists():
+                        return real
+        except OSError:
+            pass
+    return path
+
+
+def candidate_paths(name: str) -> list[str]:
     exe = f"{name}.exe" if os.name == "nt" else name
+    user_bin = get_app_data_dir() / "bin" / exe
     candidates = [get_bundle_dir() / "bin" / exe]
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         candidates.append(Path(meipass) / "bin" / exe)
         candidates.append(Path(meipass) / exe)
+    candidates.append(user_bin)
+    if name == "yt-dlp":
+        candidates.insert(0, user_bin)
+    found: list[str] = []
     for cand in candidates:
         if cand.exists():
-            return str(cand)
-    return shutil.which(name) or shutil.which(exe)
+            found.append(_resolve_shim(str(cand)))
+    for located in (shutil.which(name), shutil.which(exe)):
+        if located:
+            found.append(_resolve_shim(located))
+    unique: list[str] = []
+    for item in found:
+        if item not in unique:
+            unique.append(item)
+    return unique
+
+
+def resolve_binary(name: str) -> Optional[str]:
+    paths = candidate_paths(name)
+    return paths[0] if paths else None
+
+
+_RUNTIME_CACHE: dict[str, bool] = {}
+
+
+def _probe(path: str, args: list[str]) -> tuple[bool, str]:
+    try:
+        out = subprocess.run([path] + args, capture_output=True, text=True, timeout=25,
+                             encoding="utf-8", errors="replace", **_no_window_kwargs())
+    except (subprocess.SubprocessError, OSError) as exc:
+        return False, str(exc)[:90]
+    text = ((out.stdout or "") + (out.stderr or "")).strip()
+    first = text.splitlines()[0][:90] if text else ""
+    broken = out.returncode != 0 or "shim" in text.lower()
+    return (not broken), first
+
+
+def working_js_runtime(refresh: bool = False) -> Optional[tuple[str, str]]:
+    for name in ("deno", "node"):
+        for path in candidate_paths(name):
+            if refresh or path not in _RUNTIME_CACHE:
+                _RUNTIME_CACHE[path] = _probe(path, ["--version"])[0]
+            if _RUNTIME_CACHE[path]:
+                return name, path
+    return None
 
 
 def check_binaries() -> dict[str, Optional[str]]:
     result = {n: resolve_binary(n) for n in ("ffmpeg", "ffprobe", "fpcalc", "deno")}
     for name, path in result.items():
         if name == "deno":
-            if path:
-                log_ok("deno: найден")
-            elif resolve_binary("node"):
-                log_ok("node: найден (используется вместо deno)")
+            runtime = working_js_runtime()
+            if runtime:
+                log_ok(f"{runtime[0]}: найден и работает")
+            elif path:
+                log_err("deno найден, но не запускается (вероятно, это ярлык scoop, а не сам файл). "
+                        "Откройте ⚙ и нажмите «Установить deno».")
             else:
-                log_warn("deno/node не найден: YouTube может отвечать 'Requested format is not available'. "
-                         "Поместите deno.exe в папку bin/.")
+                log_warn("deno/node не найден: YouTube может не отдавать аудио. Откройте ⚙ и нажмите «Установить deno».")
             continue
         if path:
             log_ok(f"{name}: найден")
@@ -394,6 +473,46 @@ def read_audio_duration(path: Path) -> float:
         except (subprocess.SubprocessError, ValueError, OSError):
             pass
     return 0.0
+
+
+def audio_info_text(path: Path) -> str:
+    try:
+        audio = MutagenFile(path)
+        info = audio.info if audio is not None else None
+    except Exception:
+        return ""
+    if info is None:
+        return ""
+    parts = [path.suffix.lstrip(".").upper()]
+    rate = getattr(info, "sample_rate", 0) or 0
+    if rate:
+        parts.append(f"{rate / 1000:g} kHz")
+    bitrate = getattr(info, "bitrate", 0) or 0
+    bits = getattr(info, "bits_per_sample", 0) or 0
+    if bitrate:
+        parts.append(f"{int(round(bitrate / 1000))} kbps")
+    elif bits:
+        parts.append(f"{bits} bit")
+    return ", ".join(parts)
+
+
+def read_cover_bytes(path: Path) -> Optional[bytes]:
+    try:
+        ext = path.suffix.lower()
+        if ext == ".mp3":
+            frames = ID3(path).getall("APIC")
+            return frames[0].data if frames else None
+        if ext == ".flac":
+            pics = FLAC(path).pictures
+            return pics[0].data if pics else None
+    except Exception:
+        return None
+    return None
+
+
+def emit_track_ready(path: Path) -> None:
+    emit("track_ready", cover=read_cover_bytes(path), info=audio_info_text(path),
+         duration=read_audio_duration(path), path=str(path))
 
 
 def compute_fingerprint(path: Path) -> tuple[str, float]:
@@ -700,35 +819,193 @@ def deezer_cover_url(artist: str, title: str, duration: float = 0.0) -> str:
     return album.get("cover_xl") or album.get("cover_big") or album.get("cover_medium") or ""
 
 
-def find_cover(artist: str, title: str, duration: float = 0.0,
-               extra_urls: Iterable[str] = ()) -> Optional[tuple[bytes, str]]:
+def _strip_title(title: str) -> str:
+    text = re.sub(r"[\(\[].*?[\)\]]", " ", title or "")
+    text = re.split(r"\s+(?:feat\.?|ft\.?|featuring|при уч\.?|prod\.?)\s", text, maxsplit=1, flags=re.IGNORECASE)[0]
+    text = re.sub(r"\s+[-–—]\s+(?:remaster(?:ed)?(?:\s+\d{4})?|live|radio edit|single version|album version|version|remix).*$",
+                  "", text, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", text).strip(" -–—")
 
 
-    def _valid(img: Optional[tuple[bytes, str]]) -> Optional[tuple[bytes, str]]:
+def title_variants(title: str) -> list[str]:
+    out: list[str] = []
+    for candidate in (clean_title(title), _strip_title(title)):
+        if candidate and candidate not in out:
+            out.append(candidate)
+    return out
+
+
+def artist_variants(artist: str) -> list[str]:
+    parts = re.split(r"\s*(?:,|&|;|/|\bfeat\.?|\bft\.?|\bx\b|\bи\b|\band\b)\s*", artist or "", flags=re.IGNORECASE)
+    out = [artist] if artist else []
+    for part in parts:
+        part = part.strip()
+        if part and part not in out:
+            out.append(part)
+    return out[:4]
+
+
+def _title_ok_relaxed(want: str, got: str) -> bool:
+    for a in title_variants(want):
+        for b in title_variants(got):
+            ka, kb = normalize_key(a), normalize_key(b)
+            if ka and kb and similarity(ka, kb) >= 90:
+                return True
+    return False
+
+
+def _artist_ok_relaxed(want: str, got: str) -> bool:
+    if not want:
+        return True
+    for a in artist_variants(want):
+        for b in artist_variants(got):
+            if _artist_ok(a, b):
+                return True
+    return False
+
+
+def _relaxed_queries(artist: str, title: str) -> list[str]:
+    titles = title_variants(title)[::-1][:2]
+    variants = artist_variants(artist)
+    artists = variants[1:2] + variants[:1]
+    queries: list[str] = []
+    for t in titles:
+        for a in artists:
+            query = f"{a} {t}".strip()
+            if query not in queries:
+                queries.append(query)
+    for t in titles:
+        if t not in queries:
+            queries.append(t)
+    return queries[:3]
+
+
+def _cover_itunes_relaxed(artist: str, title: str, duration: float) -> str:
+    for country in ("us", "ru"):
+        for query in _relaxed_queries(artist, title):
+            try:
+                resp = requests.get(
+                    "https://itunes.apple.com/search",
+                    params={"term": query, "media": "music", "entity": "song", "limit": 15, "country": country},
+                    timeout=REQUEST_TIMEOUT,
+                )
+                if resp.status_code != 200:
+                    continue
+                results = resp.json().get("results") or []
+            except (requests.RequestException, ValueError):
+                continue
+            for item in results:
+                if not _title_ok_relaxed(title, item.get("trackName") or ""):
+                    continue
+                if not _artist_ok_relaxed(artist, item.get("artistName") or ""):
+                    continue
+                if not _dur_ok(duration, float(item.get("trackTimeMillis") or 0) / 1000.0, 15.0):
+                    continue
+                art = item.get("artworkUrl100") or item.get("artworkUrl60") or ""
+                if art:
+                    return art.replace("100x100bb", "1000x1000bb").replace("60x60bb", "1000x1000bb")
+            time.sleep(API_PAUSE_SEC)
+    return ""
+
+
+def _cover_deezer_relaxed(artist: str, title: str, duration: float) -> str:
+    for query in _relaxed_queries(artist, title):
+        try:
+            resp = requests.get("https://api.deezer.com/search", params={"q": query, "limit": 10},
+                                timeout=REQUEST_TIMEOUT)
+            if resp.status_code != 200:
+                continue
+            items = resp.json().get("data") or []
+        except (requests.RequestException, ValueError):
+            continue
+        for item in items:
+            if not _title_ok_relaxed(title, item.get("title") or ""):
+                continue
+            if not _artist_ok_relaxed(artist, (item.get("artist") or {}).get("name") or ""):
+                continue
+            if not _dur_ok(duration, float(item.get("duration") or 0), 15.0):
+                continue
+            album = item.get("album") or {}
+            url = album.get("cover_xl") or album.get("cover_big") or album.get("cover_medium") or ""
+            if url:
+                return url
+        time.sleep(API_PAUSE_SEC)
+    return ""
+
+
+def _cover_ytmusic_search(artist: str, title: str, duration: float, cfg: Optional[dict[str, Any]]) -> str:
+    if not cfg:
+        return ""
+    query = quote_plus(f"{artist} {title}".strip())
+    try:
+        proc = _run_ytdlp(
+            cfg, ["--flat-playlist", "--dump-json", "--playlist-end", "8",
+                  f"https://music.youtube.com/search?q={query}#songs"],
+            timeout=60,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return ""
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not _title_ok_relaxed(title, data.get("title") or ""):
+            continue
+        names = [str(data[k]) for k in ("artist", "uploader", "channel", "creator") if data.get(k)]
+        names += [str(a) for a in (data.get("artists") or []) if isinstance(a, str)]
+        if names and not any(_artist_ok_relaxed(artist, n) for n in names):
+            continue
+        if not _dur_ok(duration, float(data.get("duration") or 0), 10.0):
+            continue
+        url = ytmusic_cover_url(data)
+        if url:
+            return url
+    return ""
+
+
+def find_cover(artist: str, title: str, duration: float = 0.0, extra_urls: Iterable[str] = (),
+               cfg: Optional[dict[str, Any]] = None) -> Optional[tuple[bytes, str]]:
+    tried: list[str] = []
+
+    def attempt(name: str, url: str) -> Optional[tuple[bytes, str]]:
+        tried.append(name)
+        if not url:
+            return None
+        img = download_image(url)
         return img if img and len(img[0]) > 2000 else None
 
     meta = itunes_lookup(artist, title, duration)
     time.sleep(API_PAUSE_SEC)
-    if meta and meta.get("cover_url"):
-        img = _valid(download_image(meta["cover_url"]))
-        if img:
-            return img
-    url = deezer_cover_url(artist, title, duration)
-    if url:
-        img = _valid(download_image(url))
-        if img:
-            return img
+    img = attempt("iTunes", (meta or {}).get("cover_url") or "")
+    if img:
+        return img
+    img = attempt("Deezer", deezer_cover_url(artist, title, duration))
+    if img:
+        return img
     meta = musicbrainz_lookup(artist, title, duration)
     time.sleep(API_PAUSE_SEC)
-    if meta and meta.get("cover_url"):
-        img = _valid(download_image(meta["cover_url"]))
-        if img:
-            return img
+    img = attempt("MusicBrainz", (meta or {}).get("cover_url") or "")
+    if img:
+        return img
+    img = attempt("iTunes (расширенный поиск)", _cover_itunes_relaxed(artist, title, duration))
+    if img:
+        return img
+    img = attempt("Deezer (расширенный поиск)", _cover_deezer_relaxed(artist, title, duration))
+    if img:
+        return img
+    img = attempt("YouTube Music", _cover_ytmusic_search(artist, title, duration, cfg))
+    if img:
+        return img
     for extra in extra_urls:
         if extra:
-            img = _valid(download_image(extra))
+            img = attempt("миниатюра видео", extra)
             if img:
                 return img
+    log_warn(f"  Источники без результата: {', '.join(tried)}")
     return None
 
 
@@ -778,6 +1055,7 @@ def run_cover_check(cfg: dict[str, Any], stop_event: Optional[threading.Event] =
         return 0, 0
     log(f"Треков без обложки: {len(missing)}")
     added = 0
+    missing_report: list[str] = []
     total = len(missing)
     for i, path in enumerate(missing, 1):
         if stop_event and stop_event.is_set():
@@ -789,16 +1067,19 @@ def run_cover_check(cfg: dict[str, Any], stop_event: Optional[threading.Event] =
         artist, title = _artist_title_for_file(path, entry)
         if not title:
             continue
+        emit("track_start", index=i, total=total, artist=artist, title=title, duration=0.0, mode="covers")
         if dry_run:
             log_dry(f"  [dry-run] найти обложку: {path.name}")
             continue
         duration = (entry.duration if entry and entry.duration else read_audio_duration(path))
-        cover = find_cover(artist, title, duration)
+        cover = find_cover(artist, title, duration, cfg=cfg)
         if cover and embed_cover(path, cover):
             added += 1
             log_ok(f"  Обложка добавлена: {path.name}")
         else:
             log_warn(f"  Обложка не найдена: {path.name}")
+            missing_report.append(f"{path}\t{artist}\t{title}")
+        emit_track_ready(path)
         if entry:
             entry.cover_tried = True
             try:
@@ -812,6 +1093,13 @@ def run_cover_check(cfg: dict[str, Any], stop_event: Optional[threading.Event] =
         time.sleep(API_PAUSE_SEC)
     if not dry_run and own_index:
         index.save()
+    if missing_report and not dry_run:
+        report_path = get_app_data_dir() / "covers_missing.txt"
+        try:
+            report_path.write_text("\n".join(missing_report) + "\n", encoding="utf-8")
+            log(f"Список треков без обложки сохранён: {report_path}")
+        except OSError:
+            pass
     log_ok(f"Проверка обложек завершена. Добавлено: {added} из {total}.")
     return total, added
 
@@ -1242,6 +1530,7 @@ def run_metadata_enrich(cfg: dict[str, Any], stop_event: Optional[threading.Even
         artist, title = _artist_title_for_file(path, entry)
         if not title:
             continue
+        emit("track_start", index=i, total=total, artist=artist, title=title, duration=0.0, mode="tags")
         if dry_run:
             log_dry(f"  [dry-run] [{i}/{total}] {path.name}")
             continue
@@ -1256,6 +1545,10 @@ def run_metadata_enrich(cfg: dict[str, Any], stop_event: Optional[threading.Even
                 img = download_image(meta["cover_url"])
                 if img and len(img[0]) > 2000 and embed_cover(path, img):
                     changed.append("обложка")
+            if not has_cover(path):
+                extra_cover = find_cover(artist, title, duration, cfg=cfg)
+                if extra_cover and embed_cover(path, extra_cover):
+                    changed.append("обложка")
             if changed:
                 updated += 1
                 log_ok(f"  [{i}/{total}] {path.name}: добавлено - {', '.join(changed)}")
@@ -1263,6 +1556,7 @@ def run_metadata_enrich(cfg: dict[str, Any], stop_event: Optional[threading.Even
                 log(f"  [{i}/{total}] {path.name}: данные уже заполнены")
         else:
             log_warn(f"  [{i}/{total}] Не найдено в базах (пропуск): {path.name}")
+        emit_track_ready(path)
         try:
             st = path.stat()
         except OSError:
@@ -1432,6 +1726,13 @@ def _cookie_attempts(cfg: dict[str, Any]) -> list[list[str]]:
 
 
 def _exec_ytdlp_once(args: list[str], timeout: int) -> subprocess.CompletedProcess:
+    external = resolve_binary("yt-dlp")
+    if external:
+        return subprocess.run(
+            [external] + args,
+            capture_output=True, text=True, timeout=timeout,
+            encoding="utf-8", errors="replace", **_no_window_kwargs(),
+        )
     if getattr(sys, "frozen", False):
 
         import yt_dlp
@@ -1460,11 +1761,9 @@ def _run_ytdlp(cfg: dict[str, Any], tail_args: list[str], timeout: int = 300) ->
         base += ["--proxy", proxy]
     base += ["--no-warnings", "--ignore-errors"]
 
-    for runtime in ("deno", "node"):
-        rt_path = resolve_binary(runtime)
-        if rt_path:
-            base += ["--js-runtimes", f"{runtime}:{rt_path}"]
-            break
+    runtime = working_js_runtime()
+    if runtime:
+        base += ["--js-runtimes", f"{runtime[0]}:{runtime[1]}"]
     base += ["--remote-components", "ejs:github"]
     ffmpeg = resolve_binary("ffmpeg")
     if ffmpeg:
@@ -1479,6 +1778,217 @@ def _run_ytdlp(cfg: dict[str, Any], tail_args: list[str], timeout: int = 300) ->
             continue
         return proc
     return proc if proc is not None else subprocess.CompletedProcess(tail_args, 1, "", "yt-dlp failed")
+
+
+YTDLP_LATEST_API = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
+YTDLP_DOWNLOAD_BASE = "https://github.com/yt-dlp/yt-dlp/releases/latest/download"
+TEST_VIDEO_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+
+_ERROR_RULES: list[tuple[str, tuple[str, ...], str]] = [
+    ("format",
+     ("requested format is not available", "only images are available", "no supported javascript runtime",
+      "n challenge", "nsig extraction failed", "signature extraction failed"),
+     "YouTube не отдаёт аудио: нужен свежий yt-dlp и deno. Откройте ⚙ и нажмите «Обновить yt-dlp», затем «Проверить компоненты»."),
+    ("bot",
+     ("confirm you’re not a bot", "confirm you're not a bot", "sign in to confirm you"),
+     "YouTube просит подтвердить, что вы не бот: загрузите свежий cookies.txt кнопкой «Загрузить Cookies»."),
+    ("age",
+     ("age-restricted", "confirm your age", "inappropriate for some users"),
+     "Трек с возрастным ограничением: нужен cookies.txt от аккаунта YouTube."),
+    ("private",
+     ("private video", "members-only", "join this channel"),
+     "Видео закрыто (приватное или только для подписчиков)."),
+    ("region",
+     ("not available in your country", "blocked it in your country", "not made this video available"),
+     "Трек недоступен в вашей стране."),
+    ("unavailable",
+     ("video unavailable", "this video is not available", "has been removed", "has been terminated"),
+     "Видео удалено или недоступно."),
+    ("ffmpeg",
+     ("ffmpeg not found", "ffprobe and ffmpeg not found", "ffmpeg is not installed"),
+     "Не найден ffmpeg: положите ffmpeg.exe и ffprobe.exe в папку bin."),
+    ("network",
+     ("timed out", "connection reset", "getaddrinfo failed", "temporary failure in name resolution",
+      "http error 429", "too many requests", "unable to download"),
+     "Сетевая ошибка или лимит запросов YouTube. Повторите позже или укажите прокси в ⚙."),
+]
+
+
+def explain_ytdlp_error(text: str) -> tuple[str, str]:
+    low = (text or "").lower()
+    for code, needles, message in _ERROR_RULES:
+        if any(needle in low for needle in needles):
+            return code, message
+    return "other", "Не удалось скачать трек."
+
+
+def _requests_kwargs(cfg: Optional[dict[str, Any]]) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"timeout": 30}
+    proxy = ((cfg or {}).get("PROXY_URL") or "").strip()
+    if proxy:
+        kwargs["proxies"] = {"http": proxy, "https": proxy}
+    return kwargs
+
+
+def ytdlp_version() -> str:
+    external = resolve_binary("yt-dlp")
+    if external:
+        try:
+            out = subprocess.run([external, "--version"], capture_output=True, text=True, timeout=30,
+                                 encoding="utf-8", errors="replace", **_no_window_kwargs())
+            return (out.stdout or "").strip()
+        except (subprocess.SubprocessError, OSError):
+            return ""
+    try:
+        from yt_dlp.version import __version__
+        return str(__version__)
+    except Exception:
+        return ""
+
+
+def latest_ytdlp_version(cfg: Optional[dict[str, Any]] = None) -> str:
+    try:
+        resp = requests.get(YTDLP_LATEST_API, headers={"Accept": "application/vnd.github+json"},
+                            **_requests_kwargs(cfg))
+        if resp.status_code == 200:
+            return str(resp.json().get("tag_name") or "").strip()
+    except (requests.RequestException, ValueError):
+        pass
+    return ""
+
+
+def update_ytdlp(cfg: Optional[dict[str, Any]] = None) -> tuple[bool, str]:
+    if os.name != "nt":
+        return False, "Автообновление доступно только в Windows. Обновите командой: pip install -U yt-dlp"
+    kwargs = _requests_kwargs(cfg)
+    try:
+        sums = requests.get(f"{YTDLP_DOWNLOAD_BASE}/SHA2-256SUMS", **kwargs)
+        if sums.status_code != 200:
+            return False, "Не удалось получить контрольные суммы yt-dlp, обновление отменено."
+        expected = ""
+        for line in sums.text.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[-1].lstrip("*") == "yt-dlp.exe":
+                expected = parts[0].lower()
+                break
+        if not expected:
+            return False, "В списке контрольных сумм нет yt-dlp.exe, обновление отменено."
+        target_dir = get_app_data_dir() / "bin"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        tmp = target_dir / "yt-dlp.exe.download"
+        digest = hashlib.sha256()
+        size = 0
+        with requests.get(f"{YTDLP_DOWNLOAD_BASE}/yt-dlp.exe", stream=True, **kwargs) as resp:
+            if resp.status_code != 200:
+                return False, f"Сервер вернул код {resp.status_code}, обновление отменено."
+            with tmp.open("wb") as fh:
+                for chunk in resp.iter_content(1024 * 256):
+                    if chunk:
+                        fh.write(chunk)
+                        digest.update(chunk)
+                        size += len(chunk)
+        if digest.hexdigest() != expected:
+            tmp.unlink(missing_ok=True)
+            return False, "Контрольная сумма не совпала: файл не установлен."
+        with tmp.open("rb") as fh:
+            if fh.read(2) != b"MZ":
+                tmp.unlink(missing_ok=True)
+                return False, "Скачанный файл не является программой Windows, установка отменена."
+        os.replace(tmp, target_dir / "yt-dlp.exe")
+    except (requests.RequestException, OSError) as exc:
+        return False, f"Ошибка обновления: {exc}"
+    return True, f"yt-dlp обновлён до версии {ytdlp_version() or '?'} ({size / 1048576:.1f} МБ)"
+
+
+def check_components(cfg: Optional[dict[str, Any]] = None) -> list[tuple[str, bool, str]]:
+    rows: list[tuple[str, bool, str]] = []
+    version = ytdlp_version()
+    origin = "bin" if resolve_binary("yt-dlp") else "встроенный"
+    rows.append(("yt-dlp", bool(version), f"{version} ({origin})" if version else "не найден"))
+    for name, args in (("ffmpeg", ["-version"]), ("ffprobe", ["-version"]), ("fpcalc", ["-version"])):
+        path = resolve_binary(name)
+        if not path:
+            rows.append((name, False, "не найден, положите в папку bin"))
+            continue
+        ok, text = _probe(path, args)
+        rows.append((name, ok, text or path))
+    runtime = working_js_runtime(refresh=True)
+    if runtime:
+        rows.append((runtime[0], True, _probe(runtime[1], ["--version"])[1] or runtime[1]))
+    else:
+        broken = resolve_binary("deno")
+        if broken:
+            rows.append(("deno", False, "не запускается (похоже на ярлык scoop). Нажмите «Установить deno»"))
+        else:
+            rows.append(("deno", False, "не найден. Нажмите «Установить deno»"))
+    return rows
+
+
+DENO_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+
+
+def install_deno(cfg: Optional[dict[str, Any]] = None) -> tuple[bool, str]:
+    if os.name != "nt":
+        return False, "Автоустановка доступна только в Windows. Установите deno вручную с deno.com"
+    import zipfile
+    kwargs = _requests_kwargs(cfg)
+    kwargs["timeout"] = 60
+    target_dir = get_app_data_dir() / "bin"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    archive = target_dir / "deno.zip.download"
+    expected = ""
+    try:
+        sums = requests.get(DENO_URL + ".sha256sum", **kwargs)
+        if sums.status_code == 200 and sums.text.split():
+            expected = sums.text.split()[0].lower()
+        digest = hashlib.sha256()
+        size = 0
+        with requests.get(DENO_URL, stream=True, **kwargs) as resp:
+            if resp.status_code != 200:
+                return False, f"Сервер вернул код {resp.status_code}, установка отменена."
+            with archive.open("wb") as fh:
+                for chunk in resp.iter_content(1024 * 512):
+                    if chunk:
+                        fh.write(chunk)
+                        digest.update(chunk)
+                        size += len(chunk)
+        if expected and digest.hexdigest() != expected:
+            archive.unlink(missing_ok=True)
+            return False, "Контрольная сумма не совпала: файл не установлен."
+        with zipfile.ZipFile(archive) as zf:
+            names = [n for n in zf.namelist() if n.lower().endswith("deno.exe")]
+            if not names:
+                return False, "В архиве нет deno.exe."
+            data = zf.read(names[0])
+        part = target_dir / "deno.exe.part"
+        part.write_bytes(data)
+        os.replace(part, target_dir / "deno.exe")
+        archive.unlink(missing_ok=True)
+    except (requests.RequestException, OSError, zipfile.BadZipFile) as exc:
+        return False, f"Ошибка установки deno: {exc}"
+    _RUNTIME_CACHE.clear()
+    ok, text = _probe(str(target_dir / "deno.exe"), ["--version"])
+    if not ok:
+        return False, f"deno скачан, но не запускается: {text}"
+    note = "" if expected else " (контрольная сумма недоступна)"
+    return True, f"deno установлен: {text}{note}"
+
+
+def test_youtube_formats(cfg: dict[str, Any]) -> tuple[bool, str]:
+    if not working_js_runtime(refresh=True):
+        return False, "Нет рабочего deno: без него YouTube не отдаёт аудио. Нажмите «Установить deno»."
+    try:
+        proc = _run_ytdlp(cfg, ["-F", "--no-playlist", TEST_VIDEO_URL], timeout=90)
+    except (subprocess.SubprocessError, OSError) as exc:
+        return False, f"Не удалось выполнить проверку: {exc}"
+    out = proc.stdout or ""
+    if "audio only" in out:
+        return True, "YouTube отдаёт аудиоформаты, загрузка должна работать."
+    code, message = explain_ytdlp_error((proc.stderr or "") + out)
+    if code == "other":
+        tail = (proc.stderr or out).strip().splitlines()
+        message = "Запрос к YouTube не удался: " + (tail[-1][:160] if tail else "нет ответа")
+    return False, message
 
 
 class PlaylistSource:
@@ -1660,6 +2170,7 @@ def download_track(track: dict[str, Any], music_dir: Path, index: LibraryIndex,
         log_dry(f"  [dry-run] скачать {filename}")
         return False
 
+    emit("stage", name="download")
     url = track.get("url") or f"ytsearch1:{track.get('artist')} - {track.get('title')}"
     out_tmpl = str(music_dir / f"{artist} - {title}.%(ext)s")
     info_path = music_dir / f"{artist} - {title}.info.json"
@@ -1681,9 +2192,15 @@ def download_track(track: dict[str, Any], music_dir: Path, index: LibraryIndex,
             proc = _run_ytdlp(cfg, _build_tail(query), timeout=600)
         if proc.returncode != 0 and not target.exists():
             pop_ytdlp_info(info_path)
-            log_err(f"  Не удалось скачать: {(proc.stderr or '').strip()[-200:]}")
+            code, message = explain_ytdlp_error((proc.stderr or "") + (proc.stdout or ""))
+            LAST_ERROR["code"] = code
+            log_err(f"  {message}")
+            tail = (proc.stderr or "").strip()[-200:]
+            if tail:
+                log(f"  Подробности: {tail}")
             return False
     yt_info = pop_ytdlp_info(info_path)
+    emit("stage", name="tags")
 
     downloaded: Optional[Path] = target if target.exists() else None
     if downloaded is None:
@@ -1713,6 +2230,7 @@ def download_track(track: dict[str, Any], music_dir: Path, index: LibraryIndex,
     meta = merge_ytmusic_meta(yt_info, meta)
     album = (meta or {}).get("album") or ""
     year = (meta or {}).get("year") or ""
+    emit("stage", name="cover")
     yt_cover = ytmusic_cover_url(track)
     if (meta or {}).get("_album_from_yt"):
         cover_urls = [yt_cover]
@@ -1735,12 +2253,14 @@ def download_track(track: dict[str, Any], music_dir: Path, index: LibraryIndex,
 
     if not has_cover(downloaded):
         log_warn("  Обложки нет, ищу в других источниках...")
-        extra = find_cover(lookup_artist, lookup_title, real_dur, extra_urls=[track.get("thumbnail") or ""])
+        extra = find_cover(lookup_artist, lookup_title, real_dur, extra_urls=[track.get("thumbnail") or ""], cfg=cfg)
         if extra and embed_cover(downloaded, extra):
             log_ok("  Обложка добавлена из резервного источника.")
         else:
             log_warn("  Обложку найти не удалось.")
     index_single_file(downloaded, index, api_key="", dry_run=False)
+    emit_track_ready(downloaded)
+    emit("stage", name="done")
     return True
 
 
@@ -1800,6 +2320,8 @@ def run_sync(cfg: dict[str, Any], dry_run: bool = False, limit: Optional[int] = 
         new_tracks = new_tracks[:limit]
 
     ok = 0
+    format_streak = 0
+    alerted = False
     total = len(new_tracks)
     for i, track in enumerate(new_tracks, 1):
         if stop_event and stop_event.is_set():
@@ -1808,6 +2330,9 @@ def run_sync(cfg: dict[str, Any], dry_run: bool = False, limit: Optional[int] = 
         if progress_cb:
             progress_cb(i - 1, total)
         log(f"[{i}/{total}] {track.get('artist')} - {track.get('title')}")
+        emit("track_start", index=i, total=total, artist=track.get("artist") or "",
+             title=track.get("title") or "", duration=float(track.get("duration") or 0), mode="sync")
+        LAST_ERROR["code"] = ""
         try:
             success = download_track(track, music_dir, index, cfg, dry_run)
         except Exception as exc:
@@ -1815,8 +2340,19 @@ def run_sync(cfg: dict[str, Any], dry_run: bool = False, limit: Optional[int] = 
             success = False
         if success:
             ok += 1
+            format_streak = 0
             if not dry_run:
                 append_downloaded_id(ids_file, track["video_id"])
+        else:
+            format_streak = format_streak + 1 if LAST_ERROR["code"] == "format" else 0
+            if format_streak >= 3 and not alerted:
+                alerted = True
+                emit("component_alert", kind="ytdlp")
+                log_err("Несколько треков подряд не скачались из-за защиты YouTube. "
+                        "Откройте ⚙ и нажмите «Обновить yt-dlp», затем «Проверить компоненты».")
+            if ok == 0 and format_streak >= 5:
+                log_err("Остановка: YouTube не отдаёт аудио. Исправьте компоненты и запустите синхронизацию снова.")
+                break
         if progress_cb:
             progress_cb(i, total)
         time.sleep(API_PAUSE_SEC)
